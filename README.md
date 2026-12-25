@@ -5,8 +5,9 @@ phone, desktop and scheduled tasks. One small Clojure service, one owner, one
 address, as many connectors as you like.
 
 It comes with a **mail connector** for iCloud or any other IMAP mailbox. Claude
-can search, read, mark, move, junk and trash mail. It cannot send any, and it
-cannot delete anything permanently.
+can search, read, mark, move, junk and trash mail, and write drafts. It can send
+only to addresses you list, which is nobody until you do. It cannot delete
+anything permanently.
 
 ```
  Claude (web, phone, desktop, tasks)
@@ -94,8 +95,32 @@ new version does not start, the old one is put back.
 | `move_messages` | To any folder |
 | `mark_junk`, `not_junk` | To junk, or back to the inbox |
 | `delete_messages` | To the trash |
+| `save_draft` | Writes a new message or reply to the drafts folder, for you to send |
+| `send_message` | Sends right away. Only there once you list who it may write to |
 
-Attachments are listed but not opened.
+Attachments are listed but not opened. Drafts and sent messages are plain text.
+
+### Let it send
+
+Add this to the mail connector in `config.edn`, then `sudo homebase restart`:
+
+```clojure
+:from "Ann Lee <ann@example.com>"
+:send-to ["ann@example.com" "bob@example.com"]
+```
+
+- **`:send-to`** is the full list of who can get mail, cc included. A message to
+  anyone else is refused, and the AI is told to save a draft.
+- **`:from`** defaults to `:username`. It must be an address your provider lets
+  you send from.
+- **`:send-limit`** is how many messages can go out in 24 hours, 20 unless you
+  change it. A restart starts the count again.
+- **`:smtp`** is for providers without a preset:
+  `{:host "smtp.example.com" :port 587}`. It uses the same login as reading unless
+  you add `:username` and `:password`.
+
+Every app that is already signed in to the mail connector can then send, without
+signing in again. In Claude, set `send_message` to ask every time.
 
 ## Security
 
@@ -112,7 +137,9 @@ Attachments are listed but not opened.
 Two things no code here can fix. The AI provider sees the mail it reads. And an
 email can try to give the AI instructions: message text is labelled as
 untrusted and hidden text is removed, but review what the AI does with your
-mail, especially if other connectors can send things.
+mail, especially if other connectors can send things. This server cannot tell
+whether you approved a message, which is why it only sends to addresses you
+listed. Keep that list short: a tricked AI could still write to anyone on it.
 
 See [SECURITY.md](SECURITY.md) to report a problem.
 

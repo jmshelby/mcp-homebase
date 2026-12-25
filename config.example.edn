@@ -22,4 +22,9 @@
           :password #secret "mail-password"
           ;; Only needed when a folder is not recognised by itself:
           ;; :folders {:trash "Bin" :junk "Spam"}
+          ;; Drafts can go to anyone. Sending is off until you list who may get mail:
+          ;; :from "Your Name <you@example.com>"
+          ;; :send-to ["you@example.com"]
+          ;; :send-limit 20            ; messages in 24 hours
+          ;; :smtp {:host "smtp.example.com" :port 587}   ; only without a :preset
           }}}
