@@ -39,9 +39,10 @@
 ;; --- building
 
 (defn- message-ids
-  "Only well-formed ids: these headers come from other people's mail."
+  "Only well-formed ids of printable ASCII: these headers come from other
+  people's mail, and a strict server would refuse anything odd."
   [s]
-  (re-seq #"<[^<>\s]+>" (str s)))
+  (re-seq #"<[!-;=?-~]{1,250}>" (str s)))
 
 (defn build
   "A plain-text message. reply-headers are the :message-id and :references of the
@@ -60,7 +61,7 @@
     (when (seq cc) (.setRecipients m Message$RecipientType/CC ^"[Ljakarta.mail.Address;" (addresses cc)))
     (when answered
       (.setHeader m "In-Reply-To" answered)
-      (.setHeader m "References" (str/join "\r\n " (distinct (concat (message-ids references) [answered])))))
+      (.setHeader m "References" (str/join "\r\n " (distinct (concat (take-last 20 (message-ids references)) [answered])))))
     (doto m .saveChanges)))
 
 ;; --- sending
@@ -119,7 +120,7 @@
          (catch MessagingException e
            (throw (if (refused? e)
                     (user-error "The sending server refused this message. Nothing was sent.")
-                    (ex-info "The connection dropped while sending, so the message may have gone out. Check the sent folder, and ask the user before trying again."
+                    (ex-info "The connection dropped while sending, so the message may have gone out. Finding no copy in the sent folder does not mean it failed. Ask the user before trying again."
                              {:homebase/user-error true ::unknown true}))))
          (finally (close! transport)))))
 

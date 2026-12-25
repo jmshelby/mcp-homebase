@@ -71,6 +71,12 @@
     (testing "a stranger wrote these headers, so only message ids survive"
       (is (= ["<3@x>" ["<1@x>" "<3@x>"]]
              (headers {:message-id "<3@x>\r\nBcc: x@evil.test" :references "<1@x>\r\nBcc: <a b>"}))))
+    (testing "nor anything a strict server would reject"
+      (is (= [nil nil] (headers {:message-id "<x\u0000\u001b@z>"})))
+      (is (= [nil nil] (headers {:message-id "<é@z>"})))
+      (is (= [nil nil] (headers {:message-id (str "<" (apply str (repeat 3000 "a")) "@z>")})))
+      (is (= (conj (mapv #(str "<" % "@x>") (range 80 100)) "<new@x>")
+             (second (headers {:message-id "<new@x>" :references (str/join " " (map #(str "<" % "@x>") (range 100)))})))))
     (is (= [nil nil] (headers {:message-id nil :references "<1@x>"})))
     (is (= [nil nil] (headers {:message-id "junk"})))))
 
@@ -152,7 +158,8 @@
 (deftest lost-connection
   (with-script {:end-of-body nil}
     (fn [smtp seen]
-      (is (re-find #"may have gone out" (str (problem #(send/deliver! smtp (message))))))
+      (is (re-find #"may have gone out.*no copy in the sent folder does not mean it failed.*Ask the user"
+                   (str (problem #(send/deliver! smtp (message))))))
       (is (= 1 (count (filter #{"DATA"} @seen))) "never tried twice"))))
 
 (deftest requires-tls

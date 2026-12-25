@@ -27,6 +27,8 @@
 
 (def max-text 50000)
 (def max-part-bytes (* 5 1024 1024))
+;; How long to wait for the sent copy, in ms, before saying the message is sent.
+(def copy-wait 10000)
 
 ;; --- connection: one, shared, reopened when it drops
 
@@ -374,9 +376,11 @@
       ;; It is gone now, so nothing below may look like a failure to send.
       (merge {:count 1 :sent true}
              (when save-sent
-               (try {:saved_to (save-copy! mail :sent m)}
+               (try (let [folder (deref (future (save-copy! mail :sent m)) copy-wait nil)]
+                      (when-not folder (throw (java.util.concurrent.TimeoutException.)))
+                      {:saved_to folder})
                     (catch Exception e
-                      (log :warn "sent, but no copy saved" :error (.getName (class e)))
+                      (log :warn "sent, but no copy saved" :error (.getName (class (or (ex-cause e) e))))
                       {:warning "The message was sent, but a copy could not be saved to the sent folder. Do not send it again."})))))))
 
 ;; --- the connector

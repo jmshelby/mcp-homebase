@@ -201,6 +201,7 @@
 (deftest refusing
   (with-connector (sending :send-limit 1)
     (fn [_]
+      (is (thrown-with-msg? Exception #"one line" ((*tools* "send_message") (assoc hello :subject "a\nBcc: x@example.org"))))
       (is (thrown-with-msg? Exception #"x@example.org.*save_draft" (call "send_message" :to ["ann@example.org"] :cc ["x@example.org"] :subject "a" :text "b")))
       (is (zero? (arrived)))
       (is (:sent ((*tools* "send_message") hello)) "a refusal does not use up the limit")
@@ -229,7 +230,20 @@
         (is (:sent r))
         (is (nil? (:saved_to r)))
         (is (re-find #"was sent" (:warning r))))
-      (is (= 1 (arrived))))))
+      (is (= 1 (arrived)))))
+  (testing "a slow mailbox does not hold back the news that it was sent"
+    (with-redefs [mail/copy-wait 50
+                  mail/save-copy! (fn [& _] (Thread/sleep 3000) "Sent Messages")]
+      (with-connector (sending)
+        (fn [_]
+          (let [start (System/currentTimeMillis) r ((*tools* "send_message") hello)]
+            (is (:sent r))
+            (is (re-find #"was sent" (:warning r)))
+            (is (< (- (System/currentTimeMillis) start) 2000)))))))
+  (testing "no folder that looks like the sent folder"
+    (with-open [s (store)] (.delete (.getFolder s "Sent Messages") true))
+    (with-connector (sending)
+      (fn [_] (is (re-find #"was sent" (:warning ((*tools* "send_message") hello))))))))
 
 (deftest sending-settings
   (let [create (fn [& {:as s}] (mail/create (merge {:preset :icloud :username "ann" :password "p"} s)))]
