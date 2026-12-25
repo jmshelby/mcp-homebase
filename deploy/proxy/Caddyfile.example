@@ -1,0 +1,13 @@
+# mcp-homebase needs an HTTPS proxy in front of it. This is one for Caddy.
+mcp.example.com {
+	route {
+		# Optional: only your home network and Anthropic's servers get in.
+		# Add your home's public address too if your router sends home traffic
+		# back in through it.
+		# https://platform.claude.com/docs/en/api/ip-addresses
+		@outsider not remote_ip private_ranges 160.79.104.0/21 153.61.216.0/21
+		abort @outsider
+
+		reverse_proxy 127.0.0.1:8420
+	}
+}

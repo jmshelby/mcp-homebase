@@ -1,0 +1,53 @@
+[Unit]
+Description=mcp-homebase, MCP servers for Claude
+Documentation=https://github.com/jmshelby/mcp-homebase
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=mcp-homebase
+Group=mcp-homebase
+ExecStart=/opt/mcp-homebase/jdk/bin/java -Xmx256m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError -jar /opt/mcp-homebase/current/homebase.jar /etc/mcp-homebase/config.edn
+Restart=always
+RestartSec=5
+# Java exits with 143 when asked to stop.
+SuccessExitStatus=143
+MemoryMax=768M
+TasksMax=200
+
+StateDirectory=mcp-homebase
+StateDirectoryMode=0700
+UMask=0077
+
+# Secrets reach the app through systemd. secrets.conf, next to this file, is
+# written by "homebase" with one line per secret.
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# MemoryDenyWriteExecute stays off: Java compiles code while it runs.
+
+[Install]
+WantedBy=multi-user.target

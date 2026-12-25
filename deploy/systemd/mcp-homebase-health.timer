@@ -1,0 +1,9 @@
+[Unit]
+Description=Check mcp-homebase every minute
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart mcp-homebase if it has stopped answering
+Requisite=mcp-homebase.service
+After=mcp-homebase.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/homebase check-or-restart

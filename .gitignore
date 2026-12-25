@@ -1,0 +1,9 @@
+/target/
+/.cpcache/
+/.nrepl-port
+/config.edn
+/secrets/
+/data/
+.lsp/
+.clj-kondo/
+.DS_Store

@@ -1,0 +1,25 @@
+;; Copy this and fill it in. #secret "name" reads a file with that name from the
+;; secrets folder, so no password ever goes in this file.
+{;; The address Claude uses. HTTPS is handled by a proxy in front of this app.
+ :public-url "https://mcp.example.com"
+
+ ;; Where this app listens. Keep it on localhost.
+ :host "127.0.0.1"
+ :port 8420
+ :data-dir "/var/lib/mcp-homebase"
+
+ ;; Made by: homebase set-passphrase
+ :passphrase-hash #secret "passphrase-hash"
+
+ ;; Apps that may connect. This is the callback used by Claude's own apps.
+ :redirect-uris ["https://claude.ai/api/mcp/auth_callback"]
+
+ ;; Each one appears at /<name>/mcp
+ :connectors
+ {"mail" {:create homebase.connectors.mail/create
+          :preset :icloud              ; or :fastmail :gmail :yahoo, or :host "imap.example.com"
+          :username "you@example.com"
+          :password #secret "mail-password"
+          ;; Only needed when a folder is not recognised by itself:
+          ;; :folders {:trash "Bin" :junk "Spam"}
+          }}}

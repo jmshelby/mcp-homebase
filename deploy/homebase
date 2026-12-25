@@ -1,0 +1,155 @@
+#!/bin/bash
+# Day-to-day control of mcp-homebase. Run "homebase help".
+set -uo pipefail
+
+ROOT=/opt/mcp-homebase
+CONF=/etc/mcp-homebase
+UNIT=mcp-homebase
+DROPIN=/etc/systemd/system/$UNIT.service.d/secrets.conf
+
+fail() { echo "Error: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || fail "use sudo for this"; }
+
+setting() { sed -nE "s/^[^;]*:$1[[:space:]]+\"?([^\"[:space:]}]+).*/\\1/p" "$CONF/config.edn" 2>/dev/null | head -1; }
+port() { local p; p=$(setting port); echo "${p:-8420}"; }
+health() { curl -fsS --max-time "${2:-5}" "http://127.0.0.1:$(port)/healthz$1" 2>/dev/null; }
+
+wait_ready() {
+  for _ in $(seq 45); do
+    if health "" >/dev/null; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+sync_secrets() {
+  local new f name
+  new=$(mktemp)
+  echo "[Service]" > "$new"
+  for f in "$CONF"/secrets/*; do
+    [ -f "$f" ] || continue
+    name=${f##*/}
+    if [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then echo "LoadCredential=$name:$f" >> "$new"; fi
+  done
+  if ! cmp -s "$new" "$DROPIN"; then
+    install -D -m 644 "$new" "$DROPIN"
+    systemctl daemon-reload
+  fi
+  rm -f "$new"
+}
+
+save_secret() { # name, value on stdin
+  local tmp
+  install -d -m 700 "$CONF/secrets"
+  tmp=$(mktemp "$CONF/secrets/.new.XXXXXX") || return 1
+  cat > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$CONF/secrets/$1"
+  sync_secrets
+  if systemctl is-active -q $UNIT; then systemctl restart $UNIT; fi
+}
+
+status() {
+  local state since mem json
+  state=$(systemctl is-active $UNIT)
+  since=$(systemctl show -p ActiveEnterTimestamp --value $UNIT)
+  mem=$(systemctl show -p MemoryCurrent --value $UNIT)
+  [[ "$mem" =~ ^[0-9]+$ ]] && mem="$((mem / 1048576)) MB" || mem="-"
+  echo "Service:      $state since ${since:-never}"
+  echo "Restarts:     $(systemctl show -p NRestarts --value $UNIT) by itself"
+  echo "Memory:       $mem"
+  echo "Address:      $(setting public-url)"
+  if json=$(health "?full" 40); then
+    python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("Version:      " + d["version"])
+print("Signed in:    %d app(s)" % d["connections"])
+for name, c in d["connectors"].items():
+    print("%-14s%s" % (name + ":", "ok" if c["ok"] else "PROBLEM: " + c.get("problem", "")))
+' <<< "$json" 2>/dev/null || echo "$json"
+  else
+    echo "Not answering on port $(port). See: homebase logs"
+    return 1
+  fi
+}
+
+doctor() {
+  local bad=0 url host code
+  ok() { echo "  ok    $*"; }
+  no() { echo "  FIX   $*"; bad=1; }
+  note() { echo "  note  $*"; }
+
+  if [ -f "$CONF/config.edn" ]; then ok "config found"; else no "no $CONF/config.edn. Copy the example and fill it in"; fi
+  if systemctl is-enabled -q $UNIT 2>/dev/null; then ok "starts at boot"; else no "does not start at boot: sudo systemctl enable $UNIT"; fi
+  if systemctl is-active -q $UNIT; then ok "running"; else no "not running: sudo homebase start, then homebase logs"; fi
+  if systemctl is-active -q $UNIT-health.timer; then ok "health check on"; else no "health check off: sudo systemctl enable --now $UNIT-health.timer"; fi
+  code=$(health "?full" 40)
+  if [ -z "$code" ]; then no "not answering on port $(port)"
+  elif [[ "$code" == *'"ok":false'* ]]; then no "a connector has a problem: homebase status"
+  else ok "all connectors work"; fi
+
+  url=$(setting public-url); host=${url#https://}; host=${host%%/*}
+  if [ -n "$host" ] && [[ "$url" == https://* ]]; then
+    if getent ahosts "$host" >/dev/null; then ok "$host has an address"; else no "$host has no address: add a DNS record"; fi
+    code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "https://$host/.well-known/oauth-authorization-server")
+    case "$code" in
+      200) ok "reachable over HTTPS" ;;
+      000) no "HTTPS on $host does not answer: check the proxy, certificate and router" ;;
+      *) no "https://$host answers with $code: check that the proxy points to port $(port)" ;;
+    esac
+    code=$(echo | timeout 10 openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+    if [ -n "$code" ]; then
+      if [ "$(date -d "$code" +%s)" -gt "$(date -d '+10 days' +%s)" ]; then ok "certificate good until $code"; else no "certificate ends $code and has not renewed"; fi
+    fi
+  fi
+  if [ -f /var/run/reboot-required ] || [ "$(uname -r)" != "$(find /boot -name 'vmlinuz-*' -printf '%f\n' 2>/dev/null | sed 's/vmlinuz-//' | sort -V | tail -1)" ]; then note "a system update is waiting for a reboot"; fi
+  if [ "$(apt-get -s upgrade 2>/dev/null | grep -c '^Inst.*[Ss]ecurity')" != 0 ]; then note "security updates are waiting"; fi
+  return $bad
+}
+
+case "${1:-help}" in
+  status) status ;;
+  doctor) doctor ;;
+  logs) shift; exec journalctl -u $UNIT -o cat -n 50 -f "$@" ;;
+  start) need_root; sync_secrets; systemctl enable -q $UNIT $UNIT-health.timer
+         systemctl start $UNIT $UNIT-health.timer; wait_ready || fail "did not start. See: homebase logs"; echo "Started" ;;
+  stop) need_root; systemctl stop $UNIT-health.timer $UNIT; echo "Stopped until the next boot or: homebase start" ;;
+  restart) need_root; sync_secrets; systemctl restart $UNIT; wait_ready || fail "did not start. See: homebase logs"; echo "Restarted" ;;
+  set-secret)
+    need_root; [[ "${2:-}" =~ ^[A-Za-z0-9_-]+$ ]] || fail "usage: homebase set-secret NAME"
+    if [ -t 0 ]; then read -rsp "$2 (hidden): " value; echo; else read -r value; fi
+    [ -n "$value" ] || fail "nothing entered"
+    printf '%s\n' "$value" | save_secret "$2" && echo "Saved" ;;
+  set-passphrase)
+    need_root
+    if [ -t 0 ]; then
+      read -rsp "New passphrase (hidden): " value; echo
+      read -rsp "Again: " again; echo
+      [ "$value" = "$again" ] || fail "those did not match"
+    else read -r value; fi
+    hash=$("$ROOT/jdk/bin/java" -jar "$ROOT/current/homebase.jar" hash-passphrase <<< "$value") || exit 1
+    printf '%s\n' "$hash" | save_secret passphrase-hash && echo "Saved" ;;
+  revoke-all)
+    need_root; systemctl stop $UNIT; rm -f /var/lib/mcp-homebase/sign-ins.json; systemctl start $UNIT
+    wait_ready || fail "did not start. See: homebase logs"; echo "Every app is signed out" ;;
+  rollback)
+    need_root; old=$(readlink "$ROOT/previous") || fail "there is no previous version"
+    now=$(readlink "$ROOT/current")
+    ln -sfn "$old" "$ROOT/current"; ln -sfn "$now" "$ROOT/previous"
+    systemctl restart $UNIT; wait_ready || fail "did not start. See: homebase logs"; echo "Now running ${old#releases/}" ;;
+  sync-secrets) need_root; sync_secrets ;;
+  wait-ready) wait_ready ;;
+  check-or-restart)
+    for _ in 1 2 3; do if health "" 10 >/dev/null; then exit 0; fi; sleep 5; done
+    echo "Not answering, restarting"; systemctl restart $UNIT ;;
+  *) cat <<'EOF'
+homebase status          what is running, and whether each connector works
+homebase logs            follow the log
+homebase doctor          check everything and say what to fix
+homebase start|stop|restart
+homebase set-secret NAME type in a secret without it being shown
+homebase set-passphrase  change the sign-in passphrase
+homebase revoke-all      sign every app out
+homebase rollback        go back to the version before this one
+EOF
+  ;;
+esac
