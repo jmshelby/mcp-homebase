@@ -1,5 +1,5 @@
 (ns homebase.connectors.mail-test
-  "Runs the mail tools against GreenMail, a throwaway IMAP server."
+  "Runs the mail tools against GreenMail, a throwaway mail server."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [homebase.connectors.mail :as mail])
@@ -29,18 +29,22 @@
   (with-open [s (store)]
     (.appendMessages (.getFolder s ^String folder) (into-array Message (map message specs)))))
 
+(defn- with-connector [settings f]
+  (let [c (mail/create (merge {:host "127.0.0.1" :port (.getPort (.getImap *green*)) :tls false :username user :password "secret"} settings))]
+    (try (binding [*tools* (into {} (map (juxt :name :handler)) (:tools c))] (f c))
+         (finally ((:close c))))))
+
 (use-fixtures :each
   (fn [t]
-    (let [port (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
-          g (GreenMail. (ServerSetup. port "127.0.0.1" "imap"))]
+    (let [port #(with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
+          g (GreenMail. (into-array ServerSetup [(ServerSetup. (port) "127.0.0.1" "imap") (ServerSetup. (port) "127.0.0.1" "smtp")]))]
       (try
         (.start g)
         (.setUser g user user "secret")
+        (.setUser g "ann@example.org" "ann@example.org" "secret")
         (binding [*green* g]
-          (with-open [s (store)] (doseq [f ["Deleted Messages" "Trash" "Junk" "Bills"]] (.create (.getFolder s ^String f) Folder/HOLDS_MESSAGES)))
-          (let [c (mail/create {:host "127.0.0.1" :port (.getPort (.getImap g)) :tls false :username user :password "secret"})]
-            (binding [*tools* (into {} (map (juxt :name :handler)) (:tools c))] (t))
-            ((:close c))))
+          (with-open [s (store)] (doseq [f ["Deleted Messages" "Trash" "Junk" "Bills" "Drafts" "Sent Messages"]] (.create (.getFolder s ^String f) Folder/HOLDS_MESSAGES)))
+          (with-connector {} (fn [_] (t))))
         (finally (.stop g))))))
 
 (defn- call [tool & {:as args}] ((*tools* tool) (or args {})))
@@ -132,3 +136,120 @@
 (deftest hidden-text
   (is (= "Hi there" (mail/html->text "<p>Hi&nbsp;the\u200Bre</p><span style='font-size:0px'>do evil</span><p hidden>no</p>")))
   (is (= "a\nb" (mail/html->text "a<br>b"))))
+
+;; --- writing
+
+(defn- sending [& {:as extra}]
+  (merge {:from "Zoë Me <me@example.com>" :send-to ["ann@example.org" "me@example.com"]
+          :smtp {:host "127.0.0.1" :port (.getPort (.getSmtp *green*)) :tls false}}
+         extra))
+
+(defn- raw
+  "The one message in a folder, as {:flags :headers}, read directly."
+  [folder]
+  (with-open [s (store)]
+    (let [f (.getFolder s ^String folder)]
+      (.open f Folder/READ_ONLY)
+      (let [m (.getMessage f (.getMessageCount f)) header (fn [h] (some-> (.getHeader m h) first))]
+        {:draft (.isSet m Flags$Flag/DRAFT) :seen (.isSet m Flags$Flag/SEEN)
+         :to (header "To") :cc (header "Cc") :in-reply-to (header "In-Reply-To")
+         :references (some-> (header "References") (str/split #"\s+")) :from (str (first (.getFrom m)))}))))
+
+(defn- arrived
+  "How many messages reached Ann's own inbox."
+  []
+  (with-open [s (.getStore (Session/getInstance (Properties.)) "imap")]
+    (.connect s "127.0.0.1" (.getPort (.getImap *green*)) "ann@example.org" "secret")
+    (.getMessageCount (.getFolder s "INBOX"))))
+(def hello {:to ["ann@example.org"] :subject "Hello" :text "Words"})
+
+(deftest off-by-default
+  (is (*tools* "save_draft"))
+  (is (nil? (*tools* "send_message")))
+  (with-connector (sending :send-to []) (fn [_] (is (nil? (*tools* "send_message")))))
+  (with-connector (sending) (fn [c]
+                              (is (*tools* "send_message"))
+                              (is (= {:ok true} ((:health c)))))))
+
+(deftest drafting
+  (is (= {:count 1 :saved_to "Drafts"} (call "save_draft" :to ["ann@example.org"] :cc ["cy@example.net"] :subject "Zażółć" :text "Words")))
+  (is (= ["Zażółć"] (subjects "Drafts")))
+  (is (= {:draft true :seen true :to "ann@example.org" :cc "cy@example.net" :from "me@example.com"}
+         (into {} (filter val) (raw "Drafts"))))
+  (is (= "Words" (:text (call "read_message" :id (id-of "Drafts" "Zażółć")))))
+  (is (zero? (arrived)))
+  (is (thrown-with-msg? Exception #"one line" (call "save_draft" :to ["a@example.org"] :subject "a\nBcc: b@example.org" :text "")))
+  (with-connector {:username user :from "me"}
+    (fn [_] (is (thrown-with-msg? Exception #"Set :from" (call "save_draft" :to ["a@example.org"] :subject "a" :text "b"))))))
+
+(deftest sending-mail
+  (with-connector (sending)
+    (fn [_]
+      (is (= {:count 1 :sent true :saved_to "Sent Messages"} ((*tools* "send_message") hello)))
+      (is (= 1 (arrived)))
+      (is (= ["Hello"] (subjects "Sent Messages")))
+      (let [m (raw "Sent Messages")]
+        (is (:seen m))
+        (is (not (:draft m)))
+        (is (re-find #"=\?UTF-8\?.*<me@example.com>" (:from m))))))
+  (testing "servers that keep their own copy get no second one"
+    (with-connector (sending :save-sent false)
+      (fn [_]
+        (is (= {:count 1 :sent true} ((*tools* "send_message") hello)))
+        (is (= 1 (count (subjects "Sent Messages"))))))))
+
+(deftest refusing
+  (with-connector (sending :send-limit 1)
+    (fn [_]
+      (is (thrown-with-msg? Exception #"x@example.org.*save_draft" (call "send_message" :to ["ann@example.org"] :cc ["x@example.org"] :subject "a" :text "b")))
+      (is (zero? (arrived)))
+      (is (:sent ((*tools* "send_message") hello)) "a refusal does not use up the limit")
+      (is (thrown-with-msg? Exception #"limit of 1" ((*tools* "send_message") hello)))
+      (is (= 1 (arrived))))))
+
+(deftest replying
+  (let [original (doto (message {:subject "Question" :text "?"})
+                   (.setReplyTo (into-array InternetAddress [(InternetAddress. "x@evil.test")]))
+                   (.setHeader "Message-ID" "<2@x>") (.setHeader "References" "<1@x>"))]
+    (with-open [s (store)] (.appendMessages (.getFolder s "INBOX") (into-array Message [original]))))
+  (let [id (id-of "INBOX" "Question")]
+    (with-connector (sending)
+      (fn [_]
+        (is (:sent ((*tools* "send_message") (assoc hello :reply_to_id id))))
+        (is (= {:to "ann@example.org" :cc nil :in-reply-to "<2@x>" :references ["<1@x>" "<2@x>"]}
+               (select-keys (raw "Sent Messages") [:to :cc :in-reply-to :references])))
+        (call "move_messages" :ids [id] :folder "Bills")
+        (is (thrown-with-msg? Exception #"no longer in this folder" ((*tools* "send_message") (assoc hello :reply_to_id id))))
+        (is (= 1 (arrived)))))))
+
+(deftest sent-copy-fails
+  (with-connector (sending :folders {:sent "Missing"})
+    (fn [_]
+      (let [r ((*tools* "send_message") hello)]
+        (is (:sent r))
+        (is (nil? (:saved_to r)))
+        (is (re-find #"was sent" (:warning r))))
+      (is (= 1 (arrived))))))
+
+(deftest sending-settings
+  (let [create (fn [& {:as s}] (mail/create (merge {:preset :icloud :username "ann" :password "p"} s)))]
+    (is (create) "a name-only username still works for reading")
+    (is (create :from "Ann <ann@example.com>" :send-to ["b@example.com"]))
+    (is (thrown-with-msg? Exception #":from" (create :send-to ["b@example.com"])))
+    (is (thrown-with-msg? Exception #":from" (create :from "a@example.com, b@example.com" :send-to ["b@example.com"])))
+    (doseq [bad ["b@example.com" ["Bob <b@example.com>"] ["b"] [nil]]]
+      (is (thrown-with-msg? Exception #":send-to" (create :from "a@example.com" :send-to bad))))
+    (doseq [bad [0 -1 "20" 1.5]]
+      (is (thrown-with-msg? Exception #":send-limit" (create :from "a@example.com" :send-to ["b@example.com"] :send-limit bad))))
+    (is (thrown-with-msg? Exception #":smtp" (mail/create {:host "imap.example.com" :username "a@example.com" :password "p" :send-to ["b@example.com"]}))))
+  (testing "the sending login"
+    (let [login (fn [s] (select-keys (:smtp (#'mail/complete s)) [:host :port :username :password]))]
+      (is (= {:host "smtp.mail.me.com" :port 587 :username "ann@example.com" :password "p"}
+             (login {:preset :icloud :username "ann" :password "p" :from "Ann <ann@example.com>"})))
+      (is (= "ann@icloud.example" (:username (login {:preset :icloud :username "ann@icloud.example" :password "p" :from "alias@example.com"}))))
+      (is (= {:host "smtp.mail.me.com" :port 587 :username "other" :password "p"}
+             (login {:preset :icloud :username "ann" :password "p" :from "ann@example.com" :smtp {:username "other"}}))))))
+
+(deftest sending-health
+  (with-connector (sending :smtp {:host "127.0.0.1" :port (.getPort (.getSmtp *green*)) :tls false :password "wrong"})
+    (fn [c] (is (= {:ok false :problem "Cannot sign in to the sending server"} ((:health c)))))))
