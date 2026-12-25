@@ -2,9 +2,11 @@
   "Checks, builds and sends messages over SMTP. Knows nothing about the mailbox."
   (:require [clojure.string :as str]
             [homebase.connector :refer [user-error]])
-  (:import (jakarta.mail Message$RecipientType Session)
+  (:import (jakarta.mail AuthenticationFailedException Message$RecipientType MessagingException
+                         SendFailedException Session Transport)
            (jakarta.mail.internet InternetAddress MimeMessage)
-           (java.util Date Properties)))
+           (java.util Date Properties)
+           (org.eclipse.angus.mail.smtp SMTPSendFailedException)))
 
 ;; --- checking
 
@@ -60,3 +62,65 @@
       (.setHeader m "In-Reply-To" answered)
       (.setHeader m "References" (str/join "\r\n " (distinct (concat (message-ids references) [answered])))))
     (doto m .saveChanges)))
+
+;; --- sending
+
+(def ^:private day (* 24 60 60 1000))
+
+(defn reserve!
+  "Counts one attempt against the daily limit, or refuses. sent holds the times
+  of recent attempts, so a restart starts the count again."
+  [sent limit now]
+  (swap! sent (fn [times]
+                (let [recent (filterv #(> % (- now day)) times)]
+                  (when (>= (count recent) limit)
+                    (throw (user-error (str "Nothing was sent. The limit of " limit " messages in 24 hours is used up. Use save_draft instead."))))
+                  (conj recent now))))
+  nil)
+
+(defn- connect ^Transport [{:keys [host port username password tls]}]
+  (let [secure (not (false? tls))
+        props (doto (Properties.)
+                (.putAll (update-keys {"auth" "true"
+                                       ;; Port 465 is encrypted from the start. Others must switch before the login.
+                                       "ssl.enable" (str (and secure (= 465 port)))
+                                       "starttls.enable" (str secure) "starttls.required" (str (and secure (not= 465 port)))
+                                       "ssl.checkserveridentity" "true"
+                                       ;; Otherwise this machine's name ends up in the headers.
+                                       "localhost" "localhost"
+                                       "connectiontimeout" "15000" "timeout" "45000" "writetimeout" "15000"}
+                                      #(str "mail.smtp." %))))
+        transport (.getTransport (Session/getInstance props) "smtp")]
+    (try (.connect transport host (int port) username password)
+         transport
+         (catch AuthenticationFailedException _
+           (throw (user-error "The sending server refused the login. Nothing was sent.")))
+         (catch MessagingException _
+           (throw (user-error "Cannot reach the sending server safely. Nothing was sent."))))))
+
+(defn- close! [^Transport t] (try (.close t) (catch MessagingException _)))
+
+(defn check-login! [smtp] (close! (connect smtp)))
+
+(defn- refused?
+  "True when the server said no. A lost connection also arrives as a
+  SMTPSendFailedException, but with -1 instead of a reply code."
+  [e]
+  (if (instance? SMTPSendFailedException e)
+    (<= 400 (.getReturnCode ^SMTPSendFailedException e) 599)
+    (instance? SendFailedException e)))
+
+(defn deliver!
+  "Sends once and never retries. An error says whether the message may have gone."
+  [smtp ^MimeMessage m]
+  (let [transport (connect smtp)]
+    (try (.sendMessage transport m (.getAllRecipients m))
+         nil
+         (catch MessagingException e
+           (throw (if (refused? e)
+                    (user-error "The sending server refused this message. Nothing was sent.")
+                    (ex-info "The connection dropped while sending, so the message may have gone out. Check the sent folder, and ask the user before trying again."
+                             {:homebase/user-error true ::unknown true}))))
+         (finally (close! transport)))))
+
+(defn unknown-outcome? [e] (boolean (::unknown (ex-data e))))

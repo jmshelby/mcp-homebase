@@ -3,9 +3,11 @@
             [clojure.test :refer [deftest is testing]]
             [homebase.connector :refer [user-error?]]
             [homebase.connectors.mail.send :as send])
-  (:import (jakarta.mail Message$RecipientType Session)
+  (:import (com.icegreen.greenmail.util GreenMail ServerSetup)
+           (jakarta.mail Message$RecipientType Session)
            (jakarta.mail.internet InternetAddress MimeMessage)
-           (java.io ByteArrayInputStream ByteArrayOutputStream)
+           (java.io BufferedReader ByteArrayInputStream ByteArrayOutputStream InputStreamReader)
+           (java.net ServerSocket)
            (java.util Properties)))
 
 (def from (InternetAddress. "me@example.com" "Zoë Me" "UTF-8"))
@@ -71,3 +73,107 @@
              (headers {:message-id "<3@x>\r\nBcc: x@evil.test" :references "<1@x>\r\nBcc: <a b>"}))))
     (is (= [nil nil] (headers {:message-id nil :references "<1@x>"})))
     (is (= [nil nil] (headers {:message-id "junk"})))))
+
+;; --- sending
+
+(defn- free-port [] (with-open [s (ServerSocket. 0)] (.getLocalPort s)))
+
+(defn- with-greenmail [f]
+  (let [port (free-port) g (GreenMail. (ServerSetup. port "127.0.0.1" "smtp"))]
+    (try (.start g)
+         (.setUser g "me@example.com" "me@example.com" "secret")
+         (f g {:host "127.0.0.1" :port port :tls false :username "me@example.com" :password "secret"})
+         (finally (.stop g)))))
+
+(defn- with-script
+  "A tiny SMTP server for failures GreenMail cannot act out. end-of-body is the
+  reply once the message has arrived, or nil to hang up instead. Calls
+  (f settings seen), where seen holds every line the client sent."
+  [{:keys [end-of-body rcpt] :or {rcpt "250 ok"}} f]
+  (let [seen (atom [])
+        server (ServerSocket. 0)
+        serve (fn [socket]
+                (with-open [socket socket]
+                  (let [in (BufferedReader. (InputStreamReader. (.getInputStream socket)))
+                        out (.getOutputStream socket)
+                        say (fn [s] (.write out (.getBytes (str s "\r\n"))) (.flush out))]
+                    (say "220 hi")
+                    (loop [body? false]
+                      (when-let [line (.readLine in)]
+                        (swap! seen conj line)
+                        (cond
+                          (and body? (= "." line)) (when end-of-body (say end-of-body) (recur false))
+                          body? (recur true)
+                          (str/starts-with? line "EHLO") (do (say "250-hi") (say "250 AUTH PLAIN") (recur false))
+                          (str/starts-with? line "AUTH") (do (say "235 ok") (recur false))
+                          (str/starts-with? line "RCPT") (do (say rcpt) (recur false))
+                          (= "DATA" line) (do (say "354 go") (recur true))
+                          (= "QUIT" line) (say "221 bye")
+                          :else (do (say "250 ok") (recur false))))))))
+        worker (future (try (while true (serve (.accept server))) (catch java.io.IOException _)))]
+    (try (f {:host "127.0.0.1" :port (.getLocalPort server) :tls false :username "u" :password "p"} seen)
+         (finally (.close server) (deref worker 2000 nil)))))
+
+(defn- message [] (send/build from {:to ["ann@example.org"] :cc ["cy@example.net"] :subject "Hi" :text "Hello"} nil))
+
+(deftest delivers
+  (with-greenmail
+    (fn [g smtp]
+      (is (nil? (send/deliver! smtp (message))))
+      (let [ms (.getReceivedMessages g)]
+        (is (= 2 (count ms)) "one copy for each recipient")
+        (is (= ["Hi" "Hi"] (map #(.getSubject %) ms)))
+        (is (= "Hello" (str/trim (.getContent (first ms))))))
+      (is (nil? (send/check-login! smtp)))
+      (is (= 2 (count (.getReceivedMessages g))) "checking the login sends nothing"))))
+
+(deftest wrong-password
+  (with-greenmail
+    (fn [g smtp]
+      (let [smtp (assoc smtp :password "wrong")]
+        (is (re-find #"refused the login.*Nothing was sent" (str (problem #(send/deliver! smtp (message))))))
+        (is (problem #(send/check-login! smtp)))
+        (is (empty? (.getReceivedMessages g)))))))
+
+(deftest unreachable
+  (is (re-find #"Cannot reach.*Nothing was sent"
+               (str (problem #(send/deliver! {:host "127.0.0.1" :port (free-port) :tls false :username "u" :password "p"} (message)))))))
+
+(deftest refused
+  (testing "after the whole message arrived"
+    (with-script {:end-of-body "550 no thanks"}
+      (fn [smtp _] (is (re-find #"refused this message.*Nothing was sent" (str (problem #(send/deliver! smtp (message)))))))))
+  (testing "because of a recipient"
+    (with-script {:rcpt "550 who?"}
+      (fn [smtp seen]
+        (is (re-find #"refused this message.*Nothing was sent" (str (problem #(send/deliver! smtp (message))))))
+        (is (not-any? #{"DATA"} @seen))))))
+
+(deftest lost-connection
+  (with-script {:end-of-body nil}
+    (fn [smtp seen]
+      (is (re-find #"may have gone out" (str (problem #(send/deliver! smtp (message))))))
+      (is (= 1 (count (filter #{"DATA"} @seen))) "never tried twice"))))
+
+(deftest requires-tls
+  (with-script {:end-of-body "250 ok"}
+    (fn [smtp seen]
+      (is (re-find #"Nothing was sent" (str (problem #(send/deliver! (dissoc smtp :tls) (message))))))
+      (is (not-any? #(re-find #"AUTH|MAIL|DATA" %) @seen)))))
+
+(deftest private-greeting
+  (with-script {:end-of-body "250 ok"}
+    (fn [smtp seen]
+      (send/deliver! smtp (message))
+      (is (= "EHLO localhost" (first @seen)) "this machine's name stays private"))))
+
+(deftest cap
+  (let [sent (atom []) day (* 24 60 60 1000)]
+    (dotimes [i 20] (is (nil? (send/reserve! sent 20 i))))
+    (is (re-find #"limit of 20" (str (problem #(send/reserve! sent 20 100)))))
+    (is (problem #(send/reserve! sent 20 (dec day))))
+    (is (nil? (send/reserve! sent 20 day)) "the first one is a day old")
+    (is (problem #(send/reserve! sent 20 day))))
+  (testing "calls at the same moment cannot slip past"
+    (let [sent (atom [])]
+      (is (= 20 (count (remove some? (map deref (doall (repeatedly 50 #(future (problem (fn [] (send/reserve! sent 20 0))))))))))))))
